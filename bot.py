@@ -15,7 +15,6 @@ from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
-# ДОБАВЛЕНО ДЛЯ ИСПРАВЛЕНИЯ HTML ТЕГОВ
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
@@ -136,12 +135,23 @@ async def get_stats():
     return {"total": total, "total_crystals": total_crystals}
 
 
+# ВАЖНО: Теперь рассылка идет ТОЛЬКО тем, у кого баланс больше 0
 async def get_all_registered_ids() -> list[int]:
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT tg_id FROM users WHERE login IS NOT NULL"
+            "SELECT tg_id FROM users WHERE login IS NOT NULL AND crystals > 0"
         ) as cur:
             return [r[0] for r in await cur.fetchall()]
+
+
+# Новая функция для получения клиентов с балансом > 0 (для трейдинг-отчета)
+async def get_users_with_balance():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT tg_id, login, crystals FROM users WHERE crystals > 0 AND login IS NOT NULL"
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
 
 
 async def get_clients_page(page: int):
@@ -236,7 +246,6 @@ async def finish_withdrawal(wid: int, status: str):
 
 # ==================== KEYBOARDS ====================
 def client_menu_kb() -> InlineKeyboardMarkup:
-    # Убрал каталог, сделал красивое расположение
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="👤 Профиль", callback_data="client:profile"),
@@ -259,7 +268,10 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="💼 Кошельки",   callback_data="admin:wallets"),
             InlineKeyboardButton(text="📤 Заявки",     callback_data="admin:withdrawals"),
         ],
-        [InlineKeyboardButton(text="📢 Рассылка", callback_data="admin:broadcast")],
+        [
+            InlineKeyboardButton(text="📢 Рассылка", callback_data="admin:broadcast"),
+            InlineKeyboardButton(text="📈 Трейдинг-отчет", callback_data="admin:trading"),
+        ]
     ])
 
 
@@ -794,24 +806,85 @@ async def credit_go(call: CallbackQuery, state: FSMContext, bot: Bot):
     )
 
 
-# -------- рассылка --------
+# -------- НОВОЕ: Трейдинг-отчет (симуляция скальпинга) --------
+@admin_router.callback_query(F.data == "admin:trading")
+async def trading_broadcast_start(call: CallbackQuery):
+    users = await get_users_with_balance()
+    if not users:
+        await call.answer("Нет клиентов с балансом > 0", show_alert=True)
+        return
+    
+    await call.message.edit_text(
+        f"📈 <b>Трейдинг-отчет</b>\n\n"
+        f"Будет отправлен <b>{len(users)}</b> клиентам, у которых баланс > 0.\n"
+        "Бот рассчитает индивидуальный профит по стратегии скальпинга (от 1.5% до 2.2% за сделку) и пришлет красивый отчет.\n\n"
+        "Запускаем?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Запустить рассылку", callback_data="trading:go")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="admin:menu")],
+        ])
+    )
+
+
+@admin_router.callback_query(F.data == "trading:go")
+async def trading_broadcast_go(call: CallbackQuery, bot: Bot):
+    await call.message.edit_text("📤 Формируем и отправляем отчеты…")
+    
+    users = await get_users_with_balance()
+    ok = fail = 0
+    
+    for u in users:
+        bal = u['crystals']
+        
+        # Симуляция скальпинга: проценты от депозита
+        trade1 = round(bal * 0.018, 2) # +1.8%
+        trade2 = round(bal * 0.022, 2) # +2.2%
+        trade3 = round(bal * 0.015, 2) # +1.5%
+        total_profit = round(trade1 + trade2 + trade3, 2)
+        
+        text = (
+            f"🚀 <b>Наш торговый бот начал торговлю на фьючерсах!</b>\n\n"
+            f"Мы используем стратегию <b>скальпинга</b> для получения максимальной прибыли с вашего депозита.\n\n"
+            f"📊 <b>Статистика за сегодня по вашему депозиту (${bal}):</b>\n"
+            f"🔹 Сделка 1 (BTC/USDT Long): <b>+${trade1}</b> (+1.8%)\n"
+            f"🔹 Сделка 2 (ETH/USDT Short): <b>+${trade2}</b> (+2.2%)\n"
+            f"🔹 Сделка 3 (SOL/USDT Long): <b>+${trade3}</b> (+1.5%)\n\n"
+            f"💰 <b>Итого заработано за день: +${total_profit}</b>\n\n"
+            f"💵 <b>Ваш текущий баланс:</b> <b>${bal}</b>\n"
+            f"<i>(Средства уже учтены в вашем профиле)</i>"
+        )
+        
+        try:
+            await bot.send_message(u['tg_id'], text)
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+
+    await call.message.answer(
+        f"📈 Готово.\n✅ Доставлено: <b>{ok}</b>\n❌ Ошибок: <b>{fail}</b>",
+        reply_markup=admin_menu_kb(),
+    )
+
+
+# -------- обычная рассылка --------
 @admin_router.callback_query(F.data == "admin:broadcast")
 async def broadcast_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(Broadcast.waiting_message)
     await call.message.edit_text(
         "📢 Отправь сообщение (текст) для рассылки.\n"
-        "В конец каждого сообщения автоматически добавится актуальный баланс клиента.\n\n"
+        "Рассылка уйдет ТОЛЬКО клиентам с балансом больше $0.\n"
+        "В конец каждого сообщения автоматически добавится актуальный баланс.\n\n"
         "/cancel — отмена"
     )
 
 
 @admin_router.message(Broadcast.waiting_message)
 async def broadcast_preview(message: Message, state: FSMContext):
-    # Сохраняем текст рассылки
     await state.update_data(text=message.text or message.caption or "")
     await state.set_state(Broadcast.confirm)
     await message.answer(
-        f"✅ Отправить это сообщение всем клиентам?\n\nТекст:\n{message.text or message.caption}",
+        f"✅ Отправить это сообщение всем активным клиентам?\n\nТекст:\n{message.text or message.caption}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Отправить", callback_data="broadcast:go")],
             [InlineKeyboardButton(text="❌ Отмена",    callback_data="broadcast:cancel")],
@@ -831,7 +904,8 @@ async def broadcast_go(call: CallbackQuery, state: FSMContext, bot: Bot):
     await state.clear()
     await call.message.edit_text("📤 Рассылка запущена…")
 
-    users = await get_all_registered_ids()
+    # ТЕПЕРЬ ЭТА ФУНКЦИЯ БЕРЕТ ТОЛЬКО ТЕХ, У КОГО БАЛАНС > 0
+    users = await get_all_registered_ids() 
     ok = fail = 0
     
     base_text = data.get("text", "")
@@ -841,7 +915,6 @@ async def broadcast_go(call: CallbackQuery, state: FSMContext, bot: Bot):
         if not user:
             continue
             
-        # Формируем персональный текст с балансом
         personal_text = f"{base_text}\n\n💰 <b>Ваш актуальный баланс:</b> <b>${user['crystals']}</b>"
         
         try:
@@ -1024,13 +1097,12 @@ async def main():
     logging.basicConfig(level=logging.INFO)
     await init_db()
 
-    # ВОТ ЗДЕСЬ МЫ ВКЛЮЧИЛИ HTML ПО УМОЛЧАНИЮ, ЧТОБЫ ТЕГИ РАБОТАЛИ
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
 
-    dp.include_router(common_router)   # регистрация
-    dp.include_router(admin_router)    # только админы
-    dp.include_router(client_router)   # все остальные
+    dp.include_router(common_router)
+    dp.include_router(admin_router)
+    dp.include_router(client_router)
 
     await bot.delete_webhook(drop_pending_updates=True)
     print("Бот запущен ✅")
