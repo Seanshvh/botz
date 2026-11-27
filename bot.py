@@ -15,6 +15,9 @@ from aiogram.types import (
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
+# ДОБАВЛЕНО ДЛЯ ИСПРАВЛЕНИЯ HTML ТЕГОВ
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 
 # ==================== CONFIG ====================
 load_dotenv()
@@ -233,16 +236,16 @@ async def finish_withdrawal(wid: int, status: str):
 
 # ==================== KEYBOARDS ====================
 def client_menu_kb() -> InlineKeyboardMarkup:
+    # Убрал каталог, сделал красивое расположение
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="👤 Профиль", callback_data="client:profile"),
-            InlineKeyboardButton(text="🛒 Каталог", callback_data="client:catalog"),
+            InlineKeyboardButton(text="💬 Поддержка", callback_data="client:support"),
         ],
         [
-            InlineKeyboardButton(text="💳 Пополнение", callback_data="client:deposit"),
+            InlineKeyboardButton(text="💵 Пополнение", callback_data="client:deposit"),
             InlineKeyboardButton(text="📤 Вывод",      callback_data="client:withdraw"),
-        ],
-        [InlineKeyboardButton(text="💬 Поддержка", callback_data="client:support")],
+        ]
     ])
 
 
@@ -276,7 +279,7 @@ def clients_page_kb(rows, page, total) -> InlineKeyboardMarkup:
     buttons = []
     for r in rows:
         buttons.append([InlineKeyboardButton(
-            text=f"{r['login']}  —  💎 {r['crystals']}",
+            text=f"{r['login']}  —  $ {r['crystals']}",
             callback_data=f"admin:user:{r['tg_id']}",
         )])
     total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -293,7 +296,7 @@ def clients_page_kb(rows, page, total) -> InlineKeyboardMarkup:
 
 def client_card_kb(tg_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💎 Начислить кристаллы", callback_data=f"admin:credit:{tg_id}")],
+        [InlineKeyboardButton(text="💵 Начислить $", callback_data=f"admin:credit:{tg_id}")],
         [InlineKeyboardButton(text="⬅️ К клиентам",          callback_data="admin:users:0")],
     ])
 
@@ -325,7 +328,7 @@ def admin_withdrawals_kb(items: list[dict]) -> InlineKeyboardMarkup:
     buttons = []
     for w in items:
         buttons.append([InlineKeyboardButton(
-            text=f"#{w['id']} {w['login']} — {w['amount']} 💎 ({w['network']})",
+            text=f"#{w['id']} {w['login']} — ${w['amount']} ({w['network']})",
             callback_data=f"admin:wd:{w['id']}",
         )])
     buttons.append([InlineKeyboardButton(text="⬅️ В админ-меню", callback_data="admin:menu")])
@@ -402,7 +405,7 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         f"👋 С возвращением, <b>{user['login']}</b>!\n"
-        f"💎 Кристаллы: <b>{user['crystals']}</b>\n\n"
+        f"💵 Баланс: <b>${user['crystals']}</b>\n\n"
         "Выбери действие:",
         reply_markup=client_menu_kb(),
     )
@@ -432,7 +435,7 @@ async def reg_set_login(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         f"✅ Готово! Твой логин: <code>{login}</code>\n"
-        f"💎 Кристаллы: <b>0</b>\n\nМеню:",
+        f"💵 Баланс: <b>$0</b>\n\nМеню:",
         reply_markup=client_menu_kb(),
     )
     if is_admin(message.from_user.id):
@@ -455,24 +458,16 @@ async def show_profile(call: CallbackQuery):
     text = (
         f"👤 <b>Профиль</b>\n\n"
         f"Логин: <code>{user['login']}</code>\n"
-        f"💎 Кристаллы: <b>{user['crystals']}</b>\n"
+        f"💵 Баланс: <b>${user['crystals']}</b>\n"
         f"ID: <code>{user['tg_id']}</code>"
     )
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
-@client_router.callback_query(F.data == "client:catalog")
-async def show_catalog(call: CallbackQuery):
-    await call.message.edit_text(
-        "🛒 <b>Каталог</b>\n\n(здесь будут товары/услуги)",
-        reply_markup=back_to_client_kb(),
-    )
-
-
 @client_router.callback_query(F.data == "client:support")
 async def show_support(call: CallbackQuery):
     await call.message.edit_text(
-        "💬 <b>Поддержка</b>\n\nНапиши нам: @your_support",
+        "💬 <b>Поддержка</b>\n\nНапиши нам: @tradingbot2027",
         reply_markup=back_to_client_kb(),
     )
 
@@ -487,7 +482,7 @@ async def show_deposit(call: CallbackQuery):
     wallets = await get_wallets()
     if not wallets:
         await call.message.edit_text(
-            "💳 <b>Пополнение</b>\n\nПока реквизиты не настроены. Загляни позже.",
+            "💵 <b>Пополнение</b>\n\nПока реквизиты не настроены. Загляни позже.",
             reply_markup=back_to_client_kb(),
         )
         return
@@ -497,8 +492,8 @@ async def show_deposit(call: CallbackQuery):
         by_net.setdefault(w["network"], []).append(w["address"])
 
     lines = [
-        "💳 <b>Пополнение</b>\n",
-        "Переведи крипту на один из кошельков ниже и напиши админу @your_support с хешем транзакции:\n",
+        "💵 <b>Пополнение</b>\n",
+        "Переведи средства на один из кошельков ниже и напиши админу @tradingbot2027 с хешем транзакции:\n",
     ]
     for net, addrs in by_net.items():
         lines.append(f"\n<b>{net}</b>")
@@ -519,7 +514,7 @@ async def withdraw_start(call: CallbackQuery, state: FSMContext):
         await call.answer("Сначала пройди /start", show_alert=True)
         return
     if user["crystals"] <= 0:
-        await call.answer("❌ Нечего выводить — баланс 0 💎", show_alert=True)
+        await call.answer("❌ Нечего выводить — баланс $0", show_alert=True)
         return
 
     networks = await get_networks()
@@ -530,7 +525,7 @@ async def withdraw_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(Withdraw.waiting_network)
     await call.message.edit_text(
         f"📤 <b>Вывод</b>\n\n"
-        f"Баланс: <b>{user['crystals']}</b> 💎\n\n"
+        f"Баланс: <b>${user['crystals']}</b>\n\n"
         "Выбери сеть:",
         reply_markup=networks_kb(networks),
     )
@@ -561,7 +556,7 @@ async def withdraw_set_wallet(message: Message, state: FSMContext):
     await message.answer(
         f"📤 <b>Вывод</b>\nСеть: <b>{data['network']}</b>\n"
         f"Кошелёк: <code>{wallet}</code>\n\n"
-        f"Сколько 💎 вывести? (доступно: <b>{user['crystals']}</b>)"
+        f"Сколько $ вывести? (доступно: <b>${user['crystals']}</b>)"
     )
 
 
@@ -578,7 +573,7 @@ async def withdraw_set_amount(message: Message, state: FSMContext):
         await message.answer("❌ Сумма должна быть больше 0:")
         return
     if amount > user["crystals"]:
-        await message.answer(f"❌ Недостаточно 💎. У тебя: {user['crystals']}")
+        await message.answer(f"❌ Недостаточно средств. У тебя: ${user['crystals']}")
         return
 
     data = await state.get_data()
@@ -588,7 +583,7 @@ async def withdraw_set_amount(message: Message, state: FSMContext):
         f"Проверь заявку:\n\n"
         f"🌐 Сеть: <b>{data['network']}</b>\n"
         f"👛 Кошелёк: <code>{data['wallet']}</code>\n"
-        f"💎 Сумма: <b>{amount}</b>\n\n"
+        f"💵 Сумма: <b>${amount}</b>\n\n"
         "Отправить админу?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Отправить", callback_data="wd:submit")],
@@ -622,7 +617,7 @@ async def withdraw_submit(call: CallbackQuery, state: FSMContext, bot: Bot):
         f"👤 Клиент: <code>{user['login']}</code> (id <code>{user['tg_id']}</code>)\n"
         f"🌐 Сеть: <b>{data['network']}</b>\n"
         f"👛 Кошелёк: <code>{data['wallet']}</code>\n"
-        f"💎 Сумма: <b>{data['amount']}</b>"
+        f"💵 Сумма: <b>${data['amount']}</b>"
     )
     for admin_id in ADMIN_IDS:
         try:
@@ -658,7 +653,7 @@ async def admin_stats(call: CallbackQuery):
     await call.message.edit_text(
         f"📊 <b>Статистика</b>\n\n"
         f"👥 Клиентов: <b>{stats['total']}</b>\n"
-        f"💎 Кристаллов всего: <b>{stats['total_crystals']}</b>",
+        f"💵 Общий баланс: <b>${stats['total_crystals']}</b>",
         reply_markup=back_to_admin_kb(),
     )
 
@@ -692,7 +687,7 @@ async def admin_user_card(call: CallbackQuery):
         f"Логин: <code>{user['login']}</code>\n"
         f"Имя: {user['full_name']}\n"
         f"ID: <code>{user['tg_id']}</code>\n"
-        f"💎 Кристаллы: <b>{user['crystals']}</b>"
+        f"💵 Баланс: <b>${user['crystals']}</b>"
     )
     await call.message.edit_text(text, reply_markup=client_card_kb(tg_id))
 
@@ -708,7 +703,7 @@ async def credit_start(call: CallbackQuery, state: FSMContext):
     await state.update_data(target_tg_id=tg_id, target_login=user["login"])
     await state.set_state(CreditCrystals.waiting_amount)
     await call.message.edit_text(
-        f"💎 <b>Начисление кристаллов</b>\n"
+        f"💵 <b>Начисление средств</b>\n"
         f"Клиент: <code>{user['login']}</code>\n\n"
         "Сколько начислить? Введи <b>целое число</b>.\n"
         "Можно отрицательное — тогда спишется.\n\n"
@@ -732,7 +727,7 @@ async def credit_amount(message: Message, state: FSMContext):
     await state.set_state(CreditCrystals.waiting_notification)
     await message.answer(
         f"✍️ Введи текст уведомления, которое получит клиент.\n"
-        f"Сумма: <b>{amount:+d}</b> 💎\n\n/cancel — отмена"
+        f"Сумма: <b>${amount:+d}</b>\n\n/cancel — отмена"
     )
 
 
@@ -749,7 +744,7 @@ async def credit_notification(message: Message, state: FSMContext):
     await message.answer(
         f"Проверь:\n\n"
         f"👤 Клиент: <code>{data['target_login']}</code>\n"
-        f"💎 Сумма: <b>{data['amount']:+d}</b>\n"
+        f"💵 Сумма: <b>${data['amount']:+d}</b>\n"
         f"📝 Уведомление:\n{notification}\n\n"
         "Подтвердить?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -780,9 +775,9 @@ async def credit_go(call: CallbackQuery, state: FSMContext, bot: Bot):
     try:
         await bot.send_message(
             tg_id,
-            f"💎 <b>Начисление кристаллов</b>\n\n"
-            f"Сумма: <b>{amount:+d}</b>\n"
-            f"Баланс: <b>{user['crystals']}</b>\n\n"
+            f"💵 <b>Изменение баланса</b>\n\n"
+            f"Сумма: <b>${amount:+d}</b>\n"
+            f"Текущий баланс: <b>${user['crystals']}</b>\n\n"
             f"{notification}",
         )
         delivered = True
@@ -792,8 +787,8 @@ async def credit_go(call: CallbackQuery, state: FSMContext, bot: Bot):
     await call.message.edit_text(
         f"✅ Готово.\n\n"
         f"👤 Клиент: <code>{data['target_login']}</code>\n"
-        f"💎 Сумма: <b>{amount:+d}</b>\n"
-        f"💰 Новый баланс: <b>{user['crystals']}</b>\n"
+        f"💵 Сумма: <b>${amount:+d}</b>\n"
+        f"💰 Новый баланс: <b>${user['crystals']}</b>\n"
         f"📩 Уведомление: {'доставлено ✅' if delivered else 'не доставлено ❌'}",
         reply_markup=admin_menu_kb(),
     )
@@ -804,20 +799,19 @@ async def credit_go(call: CallbackQuery, state: FSMContext, bot: Bot):
 async def broadcast_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(Broadcast.waiting_message)
     await call.message.edit_text(
-        "📢 Отправь сообщение для рассылки.\n"
-        "Можно текст, фото, видео — бот скопирует как есть.\n\n/cancel — отмена"
+        "📢 Отправь сообщение (текст) для рассылки.\n"
+        "В конец каждого сообщения автоматически добавится актуальный баланс клиента.\n\n"
+        "/cancel — отмена"
     )
 
 
 @admin_router.message(Broadcast.waiting_message)
 async def broadcast_preview(message: Message, state: FSMContext):
-    await state.update_data(
-        from_chat_id=message.chat.id,
-        message_id=message.message_id,
-    )
+    # Сохраняем текст рассылки
+    await state.update_data(text=message.text or message.caption or "")
     await state.set_state(Broadcast.confirm)
     await message.answer(
-        "✅ Отправить это сообщение всем клиентам?",
+        f"✅ Отправить это сообщение всем клиентам?\n\nТекст:\n{message.text or message.caption}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Отправить", callback_data="broadcast:go")],
             [InlineKeyboardButton(text="❌ Отмена",    callback_data="broadcast:cancel")],
@@ -839,13 +833,19 @@ async def broadcast_go(call: CallbackQuery, state: FSMContext, bot: Bot):
 
     users = await get_all_registered_ids()
     ok = fail = 0
+    
+    base_text = data.get("text", "")
+    
     for uid in users:
+        user = await get_user(uid)
+        if not user:
+            continue
+            
+        # Формируем персональный текст с балансом
+        personal_text = f"{base_text}\n\n💰 <b>Ваш актуальный баланс:</b> <b>${user['crystals']}</b>"
+        
         try:
-            await bot.copy_message(
-                chat_id=uid,
-                from_chat_id=data["from_chat_id"],
-                message_id=data["message_id"],
-            )
+            await bot.send_message(uid, personal_text)
             ok += 1
         except Exception:
             fail += 1
@@ -947,7 +947,7 @@ async def admin_withdrawal_view(call: CallbackQuery):
         f"👤 Клиент: <code>{w['login']}</code> (id <code>{w['tg_id']}</code>)\n"
         f"🌐 Сеть: <b>{w['network']}</b>\n"
         f"👛 Кошелёк: <code>{w['wallet']}</code>\n"
-        f"💎 Сумма: <b>{w['amount']}</b>\n"
+        f"💵 Сумма: <b>${w['amount']}</b>\n"
         f"📅 Создано: {w['created_at']}\n"
         f"📊 Статус: <b>{w['status']}</b>"
     )
@@ -964,7 +964,7 @@ async def withdrawal_accept(call: CallbackQuery, bot: Bot):
 
     user = await get_user(w["tg_id"])
     if not user or user["crystals"] < w["amount"]:
-        await call.answer("❌ У клиента уже не хватает 💎", show_alert=True)
+        await call.answer("❌ У клиента уже не хватает средств", show_alert=True)
         return
 
     await add_crystals(w["tg_id"], -w["amount"])
@@ -974,7 +974,7 @@ async def withdrawal_accept(call: CallbackQuery, bot: Bot):
         await bot.send_message(
             w["tg_id"],
             f"✅ <b>Заявка на вывод #{wid} принята</b>\n\n"
-            f"💎 Списано: <b>{w['amount']}</b>\n"
+            f"💵 Списано: <b>${w['amount']}</b>\n"
             f"👛 Кошелёк: <code>{w['wallet']}</code> ({w['network']})\n\n"
             f"Ожидай поступления.",
         )
@@ -982,7 +982,7 @@ async def withdrawal_accept(call: CallbackQuery, bot: Bot):
         pass
 
     await call.message.edit_text(
-        f"✅ Заявка #{wid} принята, кристаллы списаны.",
+        f"✅ Заявка #{wid} принята, средства списаны.",
         reply_markup=back_to_admin_kb(),
     )
 
@@ -1001,8 +1001,8 @@ async def withdrawal_reject(call: CallbackQuery, bot: Bot):
         await bot.send_message(
             w["tg_id"],
             f"❌ <b>Заявка на вывод #{wid} отклонена</b>\n\n"
-            f"💎 Сумма не списана: <b>{w['amount']}</b>\n"
-            f"Свяжись с поддержкой: @your_support",
+            f"💵 Сумма не списана: <b>${w['amount']}</b>\n"
+            f"Свяжись с поддержкой: @tradingbot2027",
         )
     except Exception:
         pass
@@ -1024,7 +1024,8 @@ async def main():
     logging.basicConfig(level=logging.INFO)
     await init_db()
 
-    bot = Bot(token=BOT_TOKEN)
+    # ВОТ ЗДЕСЬ МЫ ВКЛЮЧИЛИ HTML ПО УМОЛЧАНИЮ, ЧТОБЫ ТЕГИ РАБОТАЛИ
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
 
     dp.include_router(common_router)   # регистрация
