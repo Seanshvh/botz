@@ -26,7 +26,6 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-# НАСТРОЙКА ПОСТОЯННОЙ БАЗЫ ДАННЫХ
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "bot.db"
@@ -244,17 +243,33 @@ async def get_user_trades(tg_id: int, limit=5):
             return [dict(r) for r in await cur.fetchall()]
 
 
-# ==================== ГЕНЕРАТОР СДЕЛОК ====================
+async def get_user_real_stats(tg_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM trades WHERE tg_id = ?", (tg_id,)) as cur:
+            total_trades = (await cur.fetchone())[0]
+        async with db.execute("SELECT COUNT(*) FROM trades WHERE tg_id = ? AND profit > 0", (tg_id,)) as cur:
+            successful = (await cur.fetchone())[0]
+        async with db.execute("SELECT COALESCE(SUM(profit), 0) FROM trades WHERE tg_id = ?", (tg_id,)) as cur:
+            total_profit = (await cur.fetchone())[0]
+    return total_trades, successful, total_profit
+
+
+# ==================== ГЕНЕРАТОР СДЕЛОК (С УБЫТКАМИ) ====================
 def generate_trades_data(balance: int):
-    num_trades = random.randint(3, 6)
+    num_trades = random.randint(2, 4) # В час происходит 2-4 сделки (скальпинг)
     trades = []
     total_profit = 0.0
     
-    coins = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT", "DOGE/USDT"]
+    coins = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT"]
     directions = ["Long 🟢", "Short 🔴"]
     
     for i in range(1, num_trades + 1):
-        percent = random.uniform(0.003, 0.025) 
+        # 75% шанс на профит, 25% шанс на убыток (как в реальной торговле)
+        if random.random() < 0.75:
+            percent = random.uniform(0.005, 0.02) # +0.5% до +2%
+        else:
+            percent = random.uniform(-0.015, -0.002) # -0.2% до -1.5% (убыток)
+            
         profit = round(balance * percent, 2)
         total_profit += profit
         
@@ -501,10 +516,10 @@ async def start_trading(call: CallbackQuery, bot: Bot):
     
     text = (
         f"🚀 <b>Торговый бот успешно запущен!</b>\n\n"
-        f"Ваш депозит (${user['crystals']}) передан в управление ИИ-боту.\n"
-        f"Он будет торговать на фьючерсах, а <b>каждый час</b> присылать вам отчет о заработанных средствах.\n"
-        f"Прибыль будет моментально добавляться к вашему балансу.\n\n"
-        f"Ожидайте первый отчет через 60 минут!"
+        f"Депозит <b>${user['crystals']}</b> передан в управление ИИ.\n"
+        f"Бот начал сканировать рынок и искать точки входа для скальпинга.\n\n"
+        f"⏳ <b>Первый отчет придет ровно через 60 минут.</b>\n"
+        f"Прибыль будет моментально добавляться к вашему балансу."
     )
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
@@ -517,7 +532,7 @@ async def stop_trading(call: CallbackQuery, bot: Bot):
     
     text = (
         f"🛑 <b>Торговый бот остановлен.</b>\n\n"
-        f"Бот больше не будет генерировать новые сделки и начислять прибыль.\n"
+        f"Бот закрыл все открытые позиции и больше не будет торговать.\n"
         f"Ваш текущий баланс (<b>${user['crystals']}</b>) сохранен. Вы можете вывести его или запустить торговлю снова."
     )
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
@@ -529,23 +544,24 @@ async def show_client_stats(call: CallbackQuery):
     trades = await get_user_trades(user['tg_id'], limit=7)
     
     if not trades:
-        text = "📈 <b>Статистика торговли</b>\n\nУ вас пока нет закрытых сделок. Бот начнет торговать после активации."
+        text = "📈 <b>История торговли</b>\n\nБот еще не совершил ни одной сделки. Запустите торговлю и ожидайте первый отчет."
         await call.message.edit_text(text, reply_markup=back_to_client_kb())
         return
         
     text = "📈 <b>Последние сделки бота:</b>\n\n"
     total = 0
     for t in trades:
-        text += f"🔹 {t['coin']} | {t['direction']}: <b>+${t['profit']}</b>\n"
+        sign = "+" if t['profit'] >= 0 else ""
+        icon = "🟢" if t['profit'] >= 0 else "🔴"
+        text += f"{icon} {t['coin']} | {t['direction']}: <b>{sign}${t['profit']}</b>\n"
         total += t['profit']
         
-    text += f"\n💰 <b>Общая прибыль (за последние сессии): +${round(total, 2)}</b>"
+    text += f"\n💰 <b>Результат сессий: {total:+.2f}$</b>"
     text += f"\n💵 <b>Текущий баланс:</b> <b>${user['crystals']}</b>"
     
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
-# НОВЫЙ ТЕКСТОВЫЙ ТЕРМИНАЛ ВМЕСТО ГРАФИКА
 @client_router.callback_query(F.data == "client:chart")
 async def show_client_chart(call: CallbackQuery):
     user = await get_user(call.from_user.id)
@@ -553,16 +569,21 @@ async def show_client_chart(call: CallbackQuery):
         await call.answer("❌ Пополните баланс, чтобы увидеть терминал!", show_alert=True)
         return
 
-    # Генерируем красивую статистику
-    win_rate = random.randint(78, 96) # Процент успешных сделок
-    total_trades = random.randint(120, 850)
-    successful_trades = int(total_trades * (win_rate / 100))
-    failed_trades = total_trades - successful_trades
-    
-    # Создаем визуальный прогресс-бар (10 квадратов)
-    filled_bars = int(win_rate / 10)
-    empty_bars = 10 - filled_bars
-    progress_bar = "🟩" * filled_bars + "⬜️" * empty_bars
+    # Получаем РЕАЛЬНУЮ статистику из БД
+    total_trades, successful_trades, total_profit = await get_user_real_stats(user['tg_id'])
+
+    if total_trades == 0:
+        win_rate = 0
+        failed_trades = 0
+        progress_bar = "⬜️" * 10
+    else:
+        win_rate = int((successful_trades / total_trades) * 100)
+        failed_trades = total_trades - successful_trades
+        filled_bars = int(win_rate / 10)
+        empty_bars = 10 - filled_bars
+        progress_bar = "🟩" * filled_bars + "⬜️" * empty_bars
+
+    sign = "+" if total_profit >= 0 else ""
 
     text = (
         f"📊 <b>Торговый терминал</b>\n"
@@ -576,6 +597,7 @@ async def show_client_chart(call: CallbackQuery):
         f"📊 Всего сделок: <b>{total_trades}</b>\n"
         f"✅ Успешных: <b>{successful_trades}</b>\n"
         f"❌ Убыточных: <b>{failed_trades}</b>\n"
+        f"💰 Общий профит: <b>{sign}${round(total_profit, 2)}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<i>* Данные обновляются в реальном времени</i>"
     )
@@ -994,19 +1016,22 @@ async def hourly_trading_loop(bot: Bot):
             trades_text = ""
             for t in trades_data:
                 await save_trade(u['tg_id'], t['coin'], t['direction'], t['profit'])
-                trades_text += f"🔹 {t['coin']} | {t['direction']}: <b>+${t['profit']}</b>\n"
+                sign = "+" if t['profit'] >= 0 else ""
+                icon = "🟢" if t['profit'] >= 0 else "🔴"
+                trades_text += f"{icon} {t['coin']} | {t['direction']}: <b>{sign}${t['profit']}</b>\n"
             
-            # НАЧИСЛЯЕМ ПРИБЫЛЬ НА БАЛАНС
             await add_crystals(u['tg_id'], total_profit)
             updated_user = await get_user(u['tg_id'])
             
             now_time = datetime.now().strftime("%H:%M")
+            sign = "+" if total_profit >= 0 else ""
+            
             text = (
-                f"⏰ <b>Ежечасный отчет по торговле ({now_time})</b>\n\n"
-                f"Наш ИИ-бот успешно отработал сессию на фьючерсах.\n\n"
-                f"📊 <b>Результаты сессии:</b>\n"
+                f"⏰ <b>Отчет по торговле ({now_time})</b>\n\n"
+                f"Бот завершил сессию скальпинга на фьючерсах.\n\n"
+                f"📊 <b>Сделки за этот час:</b>\n"
                 f"{trades_text}\n"
-                f"💰 <b>Итого профит: +${total_profit}</b>\n\n"
+                f"💰 <b>Результат: {sign}${total_profit}</b>\n\n"
                 f"💵 <b>Ваш новый баланс:</b> <b>${updated_user['crystals']}</b>\n"
                 f"<i>(Средства уже добавлены в ваш профиль)</i>"
             )
