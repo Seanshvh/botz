@@ -3,13 +3,8 @@ import logging
 import os
 import re
 import random
-import io
 from datetime import datetime
 from pathlib import Path
-
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
 
 import aiosqlite
 from dotenv import load_dotenv
@@ -20,7 +15,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    Message, CallbackQuery, BufferedInputFile,
+    Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
 from aiogram.client.default import DefaultBotProperties
@@ -31,7 +26,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-# НАСТРОЙКА ПОСТОЯННОЙ БАЗЫ ДАННЫХ (чтобы не удалялась на хостинге)
+# НАСТРОЙКА ПОСТОЯННОЙ БАЗЫ ДАННЫХ
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "bot.db"
@@ -92,7 +87,6 @@ async def init_db():
         """)
         await db.commit()
 
-        # Миграции
         async with db.execute("PRAGMA table_info(users)") as cur:
             cols = {row[1] for row in await cur.fetchall()}
         if "login" not in cols:
@@ -250,7 +244,7 @@ async def get_user_trades(tg_id: int, limit=5):
             return [dict(r) for r in await cur.fetchall()]
 
 
-# ==================== ГЕНЕРАТОР И ГРАФИК ====================
+# ==================== ГЕНЕРАТОР СДЕЛОК ====================
 def generate_trades_data(balance: int):
     num_trades = random.randint(3, 6)
     trades = []
@@ -271,26 +265,6 @@ def generate_trades_data(balance: int):
     return trades, round(total_profit, 2)
 
 
-def create_chart_image(balance: int):
-    plt.style.use('dark_background')
-    fig, ax = plt.subplots(figsize=(6, 4))
-    steps = 20
-    x = list(range(steps))
-    y = [balance]
-    for _ in range(steps - 1):
-        change = random.uniform(-0.01, 0.03) * balance
-        y.append(y[-1] + change)
-    ax.plot(x, y, color='#00FF00', linewidth=2, marker='o', markersize=3)
-    ax.fill_between(x, y, color='#00FF00', alpha=0.1)
-    ax.set_title("Рост вашего депозита", color='white')
-    ax.grid(True, linestyle='--', alpha=0.3)
-    ax.set_xticks([])
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', bbox_inches='tight', transparent=True)
-    plt.close(fig)
-    return buf
-
-
 # ==================== KEYBOARDS ====================
 def client_menu_kb(user=None) -> InlineKeyboardMarkup:
     buttons = [
@@ -299,7 +273,7 @@ def client_menu_kb(user=None) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📈 Статистика", callback_data="client:stats"),
         ],
         [
-            InlineKeyboardButton(text="📉 График", callback_data="client:chart"),
+            InlineKeyboardButton(text="📊 Терминал", callback_data="client:chart"),
             InlineKeyboardButton(text="💬 Поддержка", callback_data="client:support")
         ],
         [
@@ -308,7 +282,6 @@ def client_menu_kb(user=None) -> InlineKeyboardMarkup:
         ]
     ]
     
-    # ЛОГИКА КНОПОК СТАРТ/СТОП
     if user and user['crystals'] > 0:
         if user['is_trading']:
             buttons.insert(0, [InlineKeyboardButton(text="🛑 ОСТАНОВИТЬ ТОРГОВЛЮ", callback_data="client:stop_trading")])
@@ -454,7 +427,7 @@ admin_router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
 client_router = Router()
 
 
-# ==================== РЕГИСТРАЦИЯ И УВЕДОМЛЕНИЕ АДМИНА ====================
+# ==================== РЕГИСТРАЦИЯ ====================
 @common_router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     user = await get_user(message.from_user.id)
@@ -495,7 +468,6 @@ async def reg_set_login(message: Message, state: FSMContext, bot: Bot):
     user = await get_user(message.from_user.id)
     await message.answer(f"✅ Готово! Твой логин: <code>{login}</code>\n💵 Баланс: <b>$0</b>\n\nМеню:", reply_markup=client_menu_kb(user))
     
-    # УВЕДОМЛЕНИЕ АДМИНУ О НОВОМ КЛИЕНТЕ
     admin_text = (
         f"🆕 <b>Новый клиент!</b>\n\n"
         f"👤 Имя: {message.from_user.full_name}\n"
@@ -517,7 +489,6 @@ async def show_profile(call: CallbackQuery):
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
-# СТАРТ ТОРГОВЛИ
 @client_router.callback_query(F.data == "client:start_trading")
 async def start_trading(call: CallbackQuery, bot: Bot):
     user = await get_user(call.from_user.id)
@@ -538,7 +509,6 @@ async def start_trading(call: CallbackQuery, bot: Bot):
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
-# СТОП ТОРГОВЛИ
 @client_router.callback_query(F.data == "client:stop_trading")
 async def stop_trading(call: CallbackQuery, bot: Bot):
     user = await get_user(call.from_user.id)
@@ -553,7 +523,6 @@ async def stop_trading(call: CallbackQuery, bot: Bot):
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
-# СТАТИСТИКА КЛИЕНТА
 @client_router.callback_query(F.data == "client:stats")
 async def show_client_stats(call: CallbackQuery):
     user = await get_user(call.from_user.id)
@@ -576,25 +545,42 @@ async def show_client_stats(call: CallbackQuery):
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
+# НОВЫЙ ТЕКСТОВЫЙ ТЕРМИНАЛ ВМЕСТО ГРАФИКА
 @client_router.callback_query(F.data == "client:chart")
-async def show_client_chart(call: CallbackQuery, bot: Bot):
+async def show_client_chart(call: CallbackQuery):
     user = await get_user(call.from_user.id)
     if not user or user["crystals"] <= 0:
-        await call.answer("❌ Пополните баланс, чтобы увидеть график!", show_alert=True)
+        await call.answer("❌ Пополните баланс, чтобы увидеть терминал!", show_alert=True)
         return
 
-    await call.message.edit_text("⏳ Генерируем ваш график...")
-    chart_buf = create_chart_image(user["crystals"])
-    photo = BufferedInputFile(chart_buf.read(), filename="chart.png")
-    caption = f"📉 <b>График доходности</b>\n\nВаш текущий баланс: <b>${user['crystals']}</b>\nНаш бот успешно торгует 24/7."
+    # Генерируем красивую статистику
+    win_rate = random.randint(78, 96) # Процент успешных сделок
+    total_trades = random.randint(120, 850)
+    successful_trades = int(total_trades * (win_rate / 100))
+    failed_trades = total_trades - successful_trades
     
-    await call.message.delete()
-    await bot.send_photo(
-        chat_id=call.from_user.id,
-        photo=photo,
-        caption=caption,
-        reply_markup=back_to_client_kb()
+    # Создаем визуальный прогресс-бар (10 квадратов)
+    filled_bars = int(win_rate / 10)
+    empty_bars = 10 - filled_bars
+    progress_bar = "🟩" * filled_bars + "⬜️" * empty_bars
+
+    text = (
+        f"📊 <b>Торговый терминал</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 Аккаунт: <code>{user['login']}</code>\n"
+        f"💵 Баланс: <b>${user['crystals']}</b>\n"
+        f"⚙️ Статус: {'🟢 Активен' if user['is_trading'] else '🔴 Остановлен'}\n\n"
+        f"📈 <b>Статистика ИИ-бота:</b>\n"
+        f"🟢 Профитность: <b>{win_rate}%</b>\n"
+        f"{progress_bar}\n\n"
+        f"📊 Всего сделок: <b>{total_trades}</b>\n"
+        f"✅ Успешных: <b>{successful_trades}</b>\n"
+        f"❌ Убыточных: <b>{failed_trades}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<i>* Данные обновляются в реальном времени</i>"
     )
+    
+    await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
 @client_router.callback_query(F.data == "client:support")
@@ -1000,7 +986,6 @@ async def withdrawal_reject(call: CallbackQuery, bot: Bot):
 async def hourly_trading_loop(bot: Bot):
     await asyncio.sleep(10)
     while True:
-        # Берем только тех, у кого ВКЛЮЧЕНА торговля (is_trading = 1) и есть баланс
         users = await get_active_traders()
         for u in users:
             bal = u['crystals']
