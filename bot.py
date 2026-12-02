@@ -3,7 +3,8 @@ import logging
 import os
 import re
 import random
-from datetime import datetime
+import traceback
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -20,6 +21,7 @@ from aiogram.types import (
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, TelegramAPIError
 
 # ==================== CONFIG ====================
 load_dotenv()
@@ -32,6 +34,8 @@ DB_PATH = DATA_DIR / "bot.db"
 
 LOGIN_RE = re.compile(r"^[a-zA-Z0-9_]{3,20}$")
 PAGE_SIZE = 8
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 
 def is_admin(user_id: int) -> bool:
@@ -254,9 +258,9 @@ async def get_user_real_stats(tg_id: int):
     return total_trades, successful, total_profit
 
 
-# ==================== ГЕНЕРАТОР СДЕЛОК (С УБЫТКАМИ) ====================
+# ==================== ГЕНЕРАТОР СДЕЛОК ====================
 def generate_trades_data(balance: int):
-    num_trades = random.randint(2, 4) # В час происходит 2-4 сделки (скальпинг)
+    num_trades = random.randint(2, 4)
     trades = []
     total_profit = 0.0
     
@@ -264,11 +268,10 @@ def generate_trades_data(balance: int):
     directions = ["Long 🟢", "Short 🔴"]
     
     for i in range(1, num_trades + 1):
-        # 75% шанс на профит, 25% шанс на убыток (как в реальной торговле)
         if random.random() < 0.75:
-            percent = random.uniform(0.005, 0.02) # +0.5% до +2%
+            percent = random.uniform(0.005, 0.02)
         else:
-            percent = random.uniform(-0.015, -0.002) # -0.2% до -1.5% (убыток)
+            percent = random.uniform(-0.015, -0.002)
             
         profit = round(balance * percent, 2)
         total_profit += profit
@@ -518,7 +521,7 @@ async def start_trading(call: CallbackQuery, bot: Bot):
         f"🚀 <b>Торговый бот успешно запущен!</b>\n\n"
         f"Депозит <b>${user['crystals']}</b> передан в управление ИИ.\n"
         f"Бот начал сканировать рынок и искать точки входа для скальпинга.\n\n"
-        f"⏳ <b>Первый отчет придет ровно через 60 минут.</b>\n"
+        f"⏳ <b>Первый отчет придет в начале следующего часа.</b>\n"
         f"Прибыль будет моментально добавляться к вашему балансу."
     )
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
@@ -569,7 +572,6 @@ async def show_client_chart(call: CallbackQuery):
         await call.answer("❌ Пополните баланс, чтобы увидеть терминал!", show_alert=True)
         return
 
-    # Получаем РЕАЛЬНУЮ статистику из БД
     total_trades, successful_trades, total_profit = await get_user_real_stats(user['tg_id'])
 
     if total_trades == 0:
@@ -1004,48 +1006,81 @@ async def withdrawal_reject(call: CallbackQuery, bot: Bot):
     await call.message.edit_text(f"❌ Заявка #{wid} отклонена.", reply_markup=back_to_admin_kb())
 
 
-# ==================== АВТО-РАССЫЛКА И НАЧИСЛЕНИЕ ПРИБЫЛИ ====================
+# ==================== АВТО-РАССЫЛКА (ЗАЩИЩЕННАЯ) ====================
 async def hourly_trading_loop(bot: Bot):
-    await asyncio.sleep(10)
+    """
+    Этот цикл работает вечно и никогда не падает.
+    Даже если один пользователь заблокирует бота, остальные продолжат получать отчеты.
+    """
+    logging.info("Фоновый цикл торговли запущен.")
+    await asyncio.sleep(10)  # Даем боту время на инициализацию
+    
     while True:
-        users = await get_active_traders()
-        for u in users:
-            bal = u['crystals']
-            trades_data, total_profit = generate_trades_data(bal)
+        try:
+            # Вычисляем время до начала следующего часа
+            now = datetime.now()
+            next_hour = (now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1))
+            sleep_seconds = (next_hour - now).total_seconds()
             
-            trades_text = ""
-            for t in trades_data:
-                await save_trade(u['tg_id'], t['coin'], t['direction'], t['profit'])
-                sign = "+" if t['profit'] >= 0 else ""
-                icon = "🟢" if t['profit'] >= 0 else "🔴"
-                trades_text += f"{icon} {t['coin']} | {t['direction']}: <b>{sign}${t['profit']}</b>\n"
+            logging.info(f"Следующий отчет по торговле будет отправлен через {sleep_seconds:.0f} секунд (в {next_hour.strftime('%H:%M')}).")
+            await asyncio.sleep(sleep_seconds)
+
+            logging.info("Начинаем генерацию сделок...")
+            users = await get_active_traders()
             
-            await add_crystals(u['tg_id'], total_profit)
-            updated_user = await get_user(u['tg_id'])
-            
-            now_time = datetime.now().strftime("%H:%M")
-            sign = "+" if total_profit >= 0 else ""
-            
-            text = (
-                f"⏰ <b>Отчет по торговле ({now_time})</b>\n\n"
-                f"Бот завершил сессию скальпинга на фьючерсах.\n\n"
-                f"📊 <b>Сделки за этот час:</b>\n"
-                f"{trades_text}\n"
-                f"💰 <b>Результат: {sign}${total_profit}</b>\n\n"
-                f"💵 <b>Ваш новый баланс:</b> <b>${updated_user['crystals']}</b>\n"
-                f"<i>(Средства уже добавлены в ваш профиль)</i>"
-            )
-            try:
-                await bot.send_message(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
-            except Exception:
-                pass
-            await asyncio.sleep(0.1)
-        await asyncio.sleep(3600)
+            for u in users:
+                try:
+                    bal = u['crystals']
+                    trades_data, total_profit = generate_trades_data(bal)
+                    
+                    trades_text = ""
+                    for t in trades_data:
+                        await save_trade(u['tg_id'], t['coin'], t['direction'], t['profit'])
+                        sign = "+" if t['profit'] >= 0 else ""
+                        icon = "🟢" if t['profit'] >= 0 else "🔴"
+                        trades_text += f"{icon} {t['coin']} | {t['direction']}: <b>{sign}${t['profit']}</b>\n"
+                    
+                    await add_crystals(u['tg_id'], total_profit)
+                    updated_user = await get_user(u['tg_id'])
+                    
+                    now_time = datetime.now().strftime("%H:%M")
+                    sign = "+" if total_profit >= 0 else ""
+                    
+                    text = (
+                        f"⏰ <b>Отчет по торговле ({now_time})</b>\n\n"
+                        f"Бот завершил сессию скальпинга на фьючерсах.\n\n"
+                        f"📊 <b>Сделки за этот час:</b>\n"
+                        f"{trades_text}\n"
+                        f"💰 <b>Результат: {sign}${total_profit}</b>\n\n"
+                        f"💵 <b>Ваш новый баланс:</b> <b>${updated_user['crystals']}</b>\n"
+                        f"<i>(Средства уже добавлены в ваш профиль)</i>"
+                    )
+                    
+                    # Отправляем сообщение
+                    await bot.send_message(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
+                    
+                    # Задержка, чтобы Telegram не выдал Flood Control (429)
+                    await asyncio.sleep(0.2)
+                    
+                except TelegramForbiddenError:
+                    logging.warning(f"Клиент {u['tg_id']} заблокировал бота. Пропускаем.")
+                except TelegramRetryAfter as e:
+                    logging.warning(f"Лимит Telegram! Ждем {e.retry_after} секунд.")
+                    await asyncio.sleep(e.retry_after)
+                except Exception as e:
+                    logging.error(f"Ошибка при отправке отчета клиенту {u['tg_id']}: {e}")
+                    
+            logging.info(f"Отчеты по торговле успешно разосланы {len(users)} клиентам.")
+
+        except Exception as e:
+            logging.error(f"КРИТИЧЕСКАЯ ОШИБКА В ЦИКЛЕ ТОРГОВЛИ:\n{traceback.format_exc()}")
+            # Если произошла ошибка базы данных или другая глобальная ошибка,
+            # ждем 60 секунд и пробуем снова, чтобы цикл не умер.
+            await asyncio.sleep(60)
 
 
 # ==================== LAUNCH ====================
 async def main():
-    logging.basicConfig(level=logging.INFO)
     await init_db()
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -1055,6 +1090,7 @@ async def main():
     dp.include_router(admin_router)
     dp.include_router(client_router)
 
+    # Запускаем фоновый цикл
     asyncio.create_task(hourly_trading_loop(bot))
 
     await bot.delete_webhook(drop_pending_updates=True)
