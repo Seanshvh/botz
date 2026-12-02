@@ -738,6 +738,45 @@ async def admin_panel(message: Message):
     await message.answer("🛠 <b>Админ-панель</b>", reply_markup=admin_menu_kb())
 
 
+# ТЕСТОВАЯ РАССЫЛКА (Для проверки вручную)
+@admin_router.message(Command("test_trade"))
+async def test_trade_report(message: Message, bot: Bot):
+    await message.answer("🧪 Тестируем генерацию отчетов...")
+    users = await get_active_traders()
+    if not users:
+        await message.answer("❌ Нет активных клиентов с включенной торговлей (is_trading = 1).")
+        return
+
+    for u in users:
+        bal = u['crystals']
+        trades_data, total_profit = generate_trades_data(bal)
+        
+        trades_text = ""
+        for t in trades_data:
+            await save_trade(u['tg_id'], t['coin'], t['direction'], t['profit'])
+            sign = "+" if t['profit'] >= 0 else ""
+            icon = "🟢" if t['profit'] >= 0 else "🔴"
+            trades_text += f"{icon} {t['coin']} | {t['direction']}: <b>{sign}${t['profit']}</b>\n"
+        
+        await add_crystals(u['tg_id'], total_profit)
+        updated_user = await get_user(u['tg_id'])
+        
+        sign = "+" if total_profit >= 0 else ""
+        text = (
+            f"🧪 <b>ТЕСТОВЫЙ ОТЧЕТ (Ручной)</b>\n\n"
+            f"📊 <b>Сделки:</b>\n{trades_text}\n"
+            f"💰 <b>Результат: {sign}${total_profit}</b>\n\n"
+            f"💵 <b>Новый баланс:</b> <b>${updated_user['crystals']}</b>"
+        )
+        try:
+            await bot.send_message(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
+            await message.answer(f"✅ Отчет отправлен клиенту {u['login']}")
+        except Exception as e:
+            await message.answer(f"❌ Ошибка отправки {u['login']}: {e}")
+
+    await message.answer("Тест завершен.")
+
+
 @admin_router.callback_query(F.data == "admin:menu")
 async def admin_menu_cb(call: CallbackQuery, state: FSMContext):
     await state.clear()
@@ -1006,14 +1045,14 @@ async def withdrawal_reject(call: CallbackQuery, bot: Bot):
     await call.message.edit_text(f"❌ Заявка #{wid} отклонена.", reply_markup=back_to_admin_kb())
 
 
-# ==================== АВТО-РАССЫЛКА (ЗАЩИЩЕННАЯ) ====================
+# ==================== ФОНОВЫЙ ЦИКЛ ТОРГОВЛИ ====================
 async def hourly_trading_loop(bot: Bot):
     """
     Этот цикл работает вечно и никогда не падает.
     Даже если один пользователь заблокирует бота, остальные продолжат получать отчеты.
     """
     logging.info("Фоновый цикл торговли запущен.")
-    await asyncio.sleep(10)  # Даем боту время на инициализацию
+    await asyncio.sleep(10)  
     
     while True:
         try:
@@ -1074,8 +1113,6 @@ async def hourly_trading_loop(bot: Bot):
 
         except Exception as e:
             logging.error(f"КРИТИЧЕСКАЯ ОШИБКА В ЦИКЛЕ ТОРГОВЛИ:\n{traceback.format_exc()}")
-            # Если произошла ошибка базы данных или другая глобальная ошибка,
-            # ждем 60 секунд и пробуем снова, чтобы цикл не умер.
             await asyncio.sleep(60)
 
 
