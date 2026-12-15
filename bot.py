@@ -26,6 +26,7 @@ from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, Teleg
 # ==================== CONFIG ====================
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+NOTIFY_BOT_TOKEN = os.getenv("NOTIFY_BOT_TOKEN") or BOT_TOKEN
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
@@ -37,9 +38,59 @@ PAGE_SIZE = 8
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
+# ==================== NOTIFY BOT GLOBALS ====================
+_main_bot: Bot | None = None
+_notify_bot: Bot | None = None
+_notify_bot_username: str | None = None
+
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
+
+
+async def send_notification(chat_id: int, text: str, **kwargs) -> bool:
+    """
+    Отправляет уведомление через отдельного notify-бота.
+    Если пользователь ещё не нажал /start у notify-бота — fallback на основного бота.
+    Возвращает True при успешной отправке.
+    """
+    # 1) Пытаемся через отдельного notify-бота (если он есть и отличается от основного)
+    if _notify_bot is not None and _notify_bot is not _main_bot:
+        try:
+            await _notify_bot.send_message(chat_id, text, **kwargs)
+            return True
+        except TelegramForbiddenError:
+            logging.info(f"Пользователь {chat_id} не запускал notify-бота, пробуем основного.")
+        except TelegramRetryAfter as e:
+            logging.warning(f"Лимит notify-бота! Ждём {e.retry_after} сек.")
+            await asyncio.sleep(e.retry_after)
+            try:
+                await _notify_bot.send_message(chat_id, text, **kwargs)
+                return True
+            except Exception as e2:
+                logging.warning(f"Повтор notify-бота не удался для {chat_id}: {e2}")
+        except Exception as e:
+            logging.warning(f"Ошибка notify-бота для {chat_id}: {e}")
+
+    # 2) Fallback — основной бот
+    if _main_bot is not None:
+        try:
+            await _main_bot.send_message(chat_id, text, **kwargs)
+            return True
+        except TelegramForbiddenError:
+            logging.warning(f"Пользователь {chat_id} заблокировал и основного бота.")
+        except TelegramRetryAfter as e:
+            logging.warning(f"Лимит основного бота! Ждём {e.retry_after} сек.")
+            await asyncio.sleep(e.retry_after)
+            try:
+                await _main_bot.send_message(chat_id, text, **kwargs)
+                return True
+            except Exception as e2:
+                logging.warning(f"Повтор основного бота не удался для {chat_id}: {e2}")
+        except Exception as e:
+            logging.warning(f"Ошибка основного бота для {chat_id}: {e}")
+
+    return False
 
 
 # ==================== DATABASE ====================
@@ -263,23 +314,23 @@ def generate_trades_data(balance: int):
     num_trades = random.randint(2, 4)
     trades = []
     total_profit = 0.0
-    
+
     coins = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT"]
     directions = ["Long 🟢", "Short 🔴"]
-    
+
     for i in range(1, num_trades + 1):
         if random.random() < 0.75:
             percent = random.uniform(0.005, 0.02)
         else:
             percent = random.uniform(-0.015, -0.002)
-            
+
         profit = round(balance * percent, 2)
         total_profit += profit
-        
+
         coin = random.choice(coins)
         direction = random.choice(directions)
         trades.append({"coin": coin, "direction": direction, "profit": profit})
-        
+
     return trades, round(total_profit, 2)
 
 
@@ -299,13 +350,20 @@ def client_menu_kb(user=None) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📤 Вывод",      callback_data="client:withdraw"),
         ]
     ]
-    
+
     if user and user['crystals'] > 0:
         if user['is_trading']:
             buttons.insert(0, [InlineKeyboardButton(text="🛑 ОСТАНОВИТЬ ТОРГОВЛЮ", callback_data="client:stop_trading")])
         else:
             buttons.insert(0, [InlineKeyboardButton(text="🚀 ЗАПУСТИТЬ ТОРГОВЛЮ", callback_data="client:start_trading")])
-        
+
+    # Кнопка подключения notify-бота (только если настроен отдельный бот)
+    if _notify_bot_username:
+        buttons.append([InlineKeyboardButton(
+            text="🔔 Подключить уведомления",
+            url=f"https://t.me/{_notify_bot_username}"
+        )])
+
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -330,15 +388,18 @@ def back_to_admin_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="⬅️ В админ-меню", callback_data="admin:menu")]
     ])
 
+
 def back_to_client_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="client:menu")]
     ])
 
+
 def cancel_client_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⬅️ Вернуться в меню", callback_data="client:menu")]
     ])
+
 
 def cancel_admin_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -417,18 +478,22 @@ def withdrawal_review_kb(wid: int) -> InlineKeyboardMarkup:
 class Registration(StatesGroup):
     waiting_login = State()
 
+
 class CreditCrystals(StatesGroup):
     waiting_amount = State()
     waiting_notification = State()
     confirm = State()
 
+
 class Broadcast(StatesGroup):
     waiting_message = State()
     confirm = State()
 
+
 class AddWallet(StatesGroup):
     waiting_network = State()
     waiting_address = State()
+
 
 class Withdraw(StatesGroup):
     waiting_network = State()
@@ -471,7 +536,7 @@ async def cmd_start(message: Message, state: FSMContext):
 
 
 @common_router.message(Registration.waiting_login)
-async def reg_set_login(message: Message, state: FSMContext, bot: Bot):
+async def reg_set_login(message: Message, state: FSMContext):
     login = (message.text or "").strip()
     if not LOGIN_RE.match(login):
         await message.answer("❌ Логин должен быть 3–20 символов: латиница, цифры, <code>_</code>.\nПопробуй ещё раз:")
@@ -482,10 +547,10 @@ async def reg_set_login(message: Message, state: FSMContext, bot: Bot):
 
     await upsert_user(message.from_user.id, message.from_user.username, message.from_user.full_name, login=login)
     await state.clear()
-    
+
     user = await get_user(message.from_user.id)
     await message.answer(f"✅ Готово! Твой логин: <code>{login}</code>\n💵 Баланс: <b>$0</b>\n\nМеню:", reply_markup=client_menu_kb(user))
-    
+
     admin_text = (
         f"🆕 <b>Новый клиент!</b>\n\n"
         f"👤 Имя: {message.from_user.full_name}\n"
@@ -493,10 +558,7 @@ async def reg_set_login(message: Message, state: FSMContext, bot: Bot):
         f"🆔 ID: <code>{message.from_user.id}</code>"
     )
     for admin_id in ADMIN_IDS:
-        try:
-            await bot.send_message(admin_id, admin_text)
-        except Exception:
-            pass
+        await send_notification(admin_id, admin_text)
 
 
 # ==================== КЛИЕНТ ====================
@@ -508,15 +570,15 @@ async def show_profile(call: CallbackQuery):
 
 
 @client_router.callback_query(F.data == "client:start_trading")
-async def start_trading(call: CallbackQuery, bot: Bot):
+async def start_trading(call: CallbackQuery):
     user = await get_user(call.from_user.id)
     if user["crystals"] <= 0:
         await call.answer("❌ Сначала пополните баланс!", show_alert=True)
         return
-        
+
     await set_trading_status(user["tg_id"], 1)
-    user = await get_user(call.from_user.id) 
-    
+    user = await get_user(call.from_user.id)
+
     text = (
         f"🚀 <b>Торговый бот успешно запущен!</b>\n\n"
         f"Депозит <b>${user['crystals']}</b> передан в управление ИИ.\n"
@@ -528,11 +590,11 @@ async def start_trading(call: CallbackQuery, bot: Bot):
 
 
 @client_router.callback_query(F.data == "client:stop_trading")
-async def stop_trading(call: CallbackQuery, bot: Bot):
+async def stop_trading(call: CallbackQuery):
     user = await get_user(call.from_user.id)
     await set_trading_status(user["tg_id"], 0)
     user = await get_user(call.from_user.id)
-    
+
     text = (
         f"🛑 <b>Торговый бот остановлен.</b>\n\n"
         f"Бот закрыл все открытые позиции и больше не будет торговать.\n"
@@ -545,12 +607,12 @@ async def stop_trading(call: CallbackQuery, bot: Bot):
 async def show_client_stats(call: CallbackQuery):
     user = await get_user(call.from_user.id)
     trades = await get_user_trades(user['tg_id'], limit=7)
-    
+
     if not trades:
         text = "📈 <b>История торговли</b>\n\nБот еще не совершил ни одной сделки. Запустите торговлю и ожидайте первый отчет."
         await call.message.edit_text(text, reply_markup=back_to_client_kb())
         return
-        
+
     text = "📈 <b>Последние сделки бота:</b>\n\n"
     total = 0
     for t in trades:
@@ -558,10 +620,10 @@ async def show_client_stats(call: CallbackQuery):
         icon = "🟢" if t['profit'] >= 0 else "🔴"
         text += f"{icon} {t['coin']} | {t['direction']}: <b>{sign}${t['profit']}</b>\n"
         total += t['profit']
-        
+
     text += f"\n💰 <b>Результат сессий: {total:+.2f}$</b>"
     text += f"\n💵 <b>Текущий баланс:</b> <b>${user['crystals']}</b>"
-    
+
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
@@ -603,7 +665,7 @@ async def show_client_chart(call: CallbackQuery):
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<i>* Данные обновляются в реальном времени</i>"
     )
-    
+
     await call.message.edit_text(text, reply_markup=back_to_client_kb())
 
 
@@ -661,7 +723,7 @@ async def withdraw_set_network(call: CallbackQuery, state: FSMContext):
     await state.update_data(network=network)
     await state.set_state(Withdraw.waiting_wallet)
     await call.message.edit_text(
-        f"📤 <b>Вывод</b>\nСеть: <b>{network}</b>\n\nВведи <b>адрес своего кошелька</b>:", 
+        f"📤 <b>Вывод</b>\nСеть: <b>{network}</b>\n\nВведи <b>адрес своего кошелька</b>:",
         reply_markup=cancel_client_kb()
     )
 
@@ -709,7 +771,7 @@ async def withdraw_set_amount(message: Message, state: FSMContext):
 
 
 @client_router.callback_query(F.data == "wd:submit", Withdraw.confirm)
-async def withdraw_submit(call: CallbackQuery, state: FSMContext, bot: Bot):
+async def withdraw_submit(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.clear()
 
@@ -724,10 +786,7 @@ async def withdraw_submit(call: CallbackQuery, state: FSMContext, bot: Bot):
         f"💵 Сумма: <b>${data['amount']}</b>"
     )
     for admin_id in ADMIN_IDS:
-        try:
-            await bot.send_message(admin_id, text)
-        except Exception:
-            pass
+        await send_notification(admin_id, text)
 
     await call.message.edit_text(f"✅ Заявка #{wid} отправлена админу.", reply_markup=client_menu_kb(user))
 
@@ -738,9 +797,8 @@ async def admin_panel(message: Message):
     await message.answer("🛠 <b>Админ-панель</b>", reply_markup=admin_menu_kb())
 
 
-# ТЕСТОВАЯ РАССЫЛКА (Для проверки вручную)
 @admin_router.message(Command("test_trade"))
-async def test_trade_report(message: Message, bot: Bot):
+async def test_trade_report(message: Message):
     await message.answer("🧪 Тестируем генерацию отчетов...")
     users = await get_active_traders()
     if not users:
@@ -750,17 +808,17 @@ async def test_trade_report(message: Message, bot: Bot):
     for u in users:
         bal = u['crystals']
         trades_data, total_profit = generate_trades_data(bal)
-        
+
         trades_text = ""
         for t in trades_data:
             await save_trade(u['tg_id'], t['coin'], t['direction'], t['profit'])
             sign = "+" if t['profit'] >= 0 else ""
             icon = "🟢" if t['profit'] >= 0 else "🔴"
             trades_text += f"{icon} {t['coin']} | {t['direction']}: <b>{sign}${t['profit']}</b>\n"
-        
+
         await add_crystals(u['tg_id'], total_profit)
         updated_user = await get_user(u['tg_id'])
-        
+
         sign = "+" if total_profit >= 0 else ""
         text = (
             f"🧪 <b>ТЕСТОВЫЙ ОТЧЕТ (Ручной)</b>\n\n"
@@ -768,11 +826,11 @@ async def test_trade_report(message: Message, bot: Bot):
             f"💰 <b>Результат: {sign}${total_profit}</b>\n\n"
             f"💵 <b>Новый баланс:</b> <b>${updated_user['crystals']}</b>"
         )
-        try:
-            await bot.send_message(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
+        ok = await send_notification(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
+        if ok:
             await message.answer(f"✅ Отчет отправлен клиенту {u['login']}")
-        except Exception as e:
-            await message.answer(f"❌ Ошибка отправки {u['login']}: {e}")
+        else:
+            await message.answer(f"❌ Не удалось отправить {u['login']}")
 
     await message.answer("Тест завершен.")
 
@@ -857,7 +915,7 @@ async def credit_notification(message: Message, state: FSMContext):
 
 
 @admin_router.callback_query(F.data == "credit:go", CreditCrystals.confirm)
-async def credit_go(call: CallbackQuery, state: FSMContext, bot: Bot):
+async def credit_go(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.clear()
 
@@ -868,15 +926,11 @@ async def credit_go(call: CallbackQuery, state: FSMContext, bot: Bot):
     await add_crystals(tg_id, amount)
     user = await get_user(tg_id)
 
-    try:
-        await bot.send_message(
-            tg_id,
-            f"💵 <b>Изменение баланса</b>\n\nСумма: <b>${amount:+d}</b>\nТекущий баланс: <b>${user['crystals']}</b>\n\n{notification}",
-            reply_markup=client_menu_kb(user)
-        )
-        delivered = True
-    except Exception:
-        delivered = False
+    delivered = await send_notification(
+        tg_id,
+        f"💵 <b>Изменение баланса</b>\n\nСумма: <b>${amount:+d}</b>\nТекущий баланс: <b>${user['crystals']}</b>\n\n{notification}",
+        reply_markup=client_menu_kb(user)
+    )
 
     await call.message.edit_text(
         f"✅ Готово.\n\n👤 Клиент: <code>{data['target_login']}</code>\n💵 Сумма: <b>${amount:+d}</b>\n💰 Новый баланс: <b>${user['crystals']}</b>\n📩 Уведомление: {'доставлено ✅' if delivered else 'не доставлено ❌'}",
@@ -907,7 +961,7 @@ async def broadcast_preview(message: Message, state: FSMContext):
 
 
 @admin_router.callback_query(F.data == "broadcast:go", Broadcast.confirm)
-async def broadcast_go(call: CallbackQuery, state: FSMContext, bot: Bot):
+async def broadcast_go(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.clear()
     await call.message.edit_text("📤 Рассылка запущена…")
@@ -915,15 +969,14 @@ async def broadcast_go(call: CallbackQuery, state: FSMContext, bot: Bot):
     users = await get_all_registered_ids()
     ok = fail = 0
     base_text = data.get("text", "")
-    
+
     for uid in users:
         user = await get_user(uid)
         if not user: continue
         personal_text = f"{base_text}\n\n💰 <b>Ваш актуальный баланс:</b> <b>${user['crystals']}</b>"
-        try:
-            await bot.send_message(uid, personal_text, reply_markup=client_menu_kb(user))
+        if await send_notification(uid, personal_text, reply_markup=client_menu_kb(user)):
             ok += 1
-        except Exception:
+        else:
             fail += 1
         await asyncio.sleep(0.05)
 
@@ -1001,7 +1054,7 @@ async def admin_withdrawal_view(call: CallbackQuery):
 
 
 @admin_router.callback_query(F.data.startswith("wd:accept:"))
-async def withdrawal_accept(call: CallbackQuery, bot: Bot):
+async def withdrawal_accept(call: CallbackQuery):
     wid = int(call.data.split(":")[2])
     w = await get_withdrawal(wid)
     if not w or w["status"] != "pending":
@@ -1015,19 +1068,19 @@ async def withdrawal_accept(call: CallbackQuery, bot: Bot):
 
     await add_crystals(w["tg_id"], -w["amount"])
     await finish_withdrawal(wid, "accepted")
-    
-    updated_user = await get_user(w["tg_id"])
 
-    try:
-        await bot.send_message(w["tg_id"], f"✅ <b>Заявка #{wid} принята</b>\n\n💵 Списано: <b>${w['amount']}</b>\n👛 Кошелёк: <code>{w['wallet']}</code>", reply_markup=client_menu_kb(updated_user))
-    except Exception:
-        pass
+    updated_user = await get_user(w["tg_id"])
+    await send_notification(
+        w["tg_id"],
+        f"✅ <b>Заявка #{wid} принята</b>\n\n💵 Списано: <b>${w['amount']}</b>\n👛 Кошелёк: <code>{w['wallet']}</code>",
+        reply_markup=client_menu_kb(updated_user)
+    )
 
     await call.message.edit_text(f"✅ Заявка #{wid} принята, средства списаны.", reply_markup=back_to_admin_kb())
 
 
 @admin_router.callback_query(F.data.startswith("wd:reject:"))
-async def withdrawal_reject(call: CallbackQuery, bot: Bot):
+async def withdrawal_reject(call: CallbackQuery):
     wid = int(call.data.split(":")[2])
     w = await get_withdrawal(wid)
     if not w or w["status"] != "pending":
@@ -1036,55 +1089,50 @@ async def withdrawal_reject(call: CallbackQuery, bot: Bot):
 
     await finish_withdrawal(wid, "rejected")
     user = await get_user(w["tg_id"])
-
-    try:
-        await bot.send_message(w["tg_id"], f"❌ <b>Заявка #{wid} отклонена</b>\n\n💵 Сумма не списана: <b>${w['amount']}</b>\nСвяжись с поддержкой: @tradingbot2027", reply_markup=client_menu_kb(user))
-    except Exception:
-        pass
+    await send_notification(
+        w["tg_id"],
+        f"❌ <b>Заявка #{wid} отклонена</b>\n\n💵 Сумма не списана: <b>${w['amount']}</b>\nСвяжись с поддержкой: @tradingbot2027",
+        reply_markup=client_menu_kb(user)
+    )
 
     await call.message.edit_text(f"❌ Заявка #{wid} отклонена.", reply_markup=back_to_admin_kb())
 
 
 # ==================== ФОНОВЫЙ ЦИКЛ ТОРГОВЛИ ====================
-async def hourly_trading_loop(bot: Bot):
-    """
-    Этот цикл работает вечно и никогда не падает.
-    Даже если один пользователь заблокирует бота, остальные продолжат получать отчеты.
-    """
+async def hourly_trading_loop():
     logging.info("Фоновый цикл торговли запущен.")
-    await asyncio.sleep(10)  
-    
+    await asyncio.sleep(10)
+
     while True:
         try:
-            # Вычисляем время до начала следующего часа
             now = datetime.now()
             next_hour = (now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1))
             sleep_seconds = (next_hour - now).total_seconds()
-            
+
             logging.info(f"Следующий отчет по торговле будет отправлен через {sleep_seconds:.0f} секунд (в {next_hour.strftime('%H:%M')}).")
             await asyncio.sleep(sleep_seconds)
 
             logging.info("Начинаем генерацию сделок...")
             users = await get_active_traders()
-            
+
             for u in users:
                 try:
                     bal = u['crystals']
                     trades_data, total_profit = generate_trades_data(bal)
-                    
+
                     trades_text = ""
                     for t in trades_data:
                         await save_trade(u['tg_id'], t['coin'], t['direction'], t['profit'])
                         sign = "+" if t['profit'] >= 0 else ""
                         icon = "🟢" if t['profit'] >= 0 else "🔴"
                         trades_text += f"{icon} {t['coin']} | {t['direction']}: <b>{sign}${t['profit']}</b>\n"
-                    
+
                     await add_crystals(u['tg_id'], total_profit)
                     updated_user = await get_user(u['tg_id'])
-                    
+
                     now_time = datetime.now().strftime("%H:%M")
                     sign = "+" if total_profit >= 0 else ""
-                    
+
                     text = (
                         f"⏰ <b>Отчет по торговле ({now_time})</b>\n\n"
                         f"Бот завершил сессию скальпинга на фьючерсах.\n\n"
@@ -1094,21 +1142,13 @@ async def hourly_trading_loop(bot: Bot):
                         f"💵 <b>Ваш новый баланс:</b> <b>${updated_user['crystals']}</b>\n"
                         f"<i>(Средства уже добавлены в ваш профиль)</i>"
                     )
-                    
-                    # Отправляем сообщение
-                    await bot.send_message(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
-                    
-                    # Задержка, чтобы Telegram не выдал Flood Control (429)
+
+                    await send_notification(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
                     await asyncio.sleep(0.2)
-                    
-                except TelegramForbiddenError:
-                    logging.warning(f"Клиент {u['tg_id']} заблокировал бота. Пропускаем.")
-                except TelegramRetryAfter as e:
-                    logging.warning(f"Лимит Telegram! Ждем {e.retry_after} секунд.")
-                    await asyncio.sleep(e.retry_after)
+
                 except Exception as e:
                     logging.error(f"Ошибка при отправке отчета клиенту {u['tg_id']}: {e}")
-                    
+
             logging.info(f"Отчеты по торговле успешно разосланы {len(users)} клиентам.")
 
         except Exception as e:
@@ -1118,21 +1158,63 @@ async def hourly_trading_loop(bot: Bot):
 
 # ==================== LAUNCH ====================
 async def main():
+    global _main_bot, _notify_bot, _notify_bot_username
+
     await init_db()
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher(storage=MemoryStorage())
+    _main_bot = bot
 
+    notify_bot = bot
+    notify_dp = None
+
+    # ===== Инициализация отдельного notify-бота =====
+    if NOTIFY_BOT_TOKEN and NOTIFY_BOT_TOKEN != BOT_TOKEN:
+        try:
+            notify_bot = Bot(token=NOTIFY_BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+            me = await notify_bot.get_me()
+            _notify_bot = notify_bot
+            _notify_bot_username = me.username
+            logging.info(f"🔔 Notification bot: @{me.username}")
+            logging.info(f"⚠️  Не забудьте нажать /start у @{me.username}, иначе уведомления пойдут через основного бота!")
+
+            notify_dp = Dispatcher(storage=MemoryStorage())
+
+            @notify_dp.message(CommandStart())
+            async def _notify_start(message: Message):
+                await message.answer(
+                    "✅ <b>Уведомления подключены!</b>\n\n"
+                    "Теперь вы будете получать отчеты о торговле и другие уведомления здесь."
+                )
+        except Exception as e:
+            logging.error(f"Не удалось инициализировать notify-бота: {e}")
+            _notify_bot = None
+            _notify_bot_username = None
+            notify_bot = bot
+            notify_dp = None
+
+    dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(common_router)
     dp.include_router(admin_router)
     dp.include_router(client_router)
 
     # Запускаем фоновый цикл
-    asyncio.create_task(hourly_trading_loop(bot))
+    asyncio.create_task(hourly_trading_loop())
 
     await bot.delete_webhook(drop_pending_updates=True)
+
+    polling_tasks = [asyncio.create_task(dp.start_polling(bot))]
+
+    if notify_dp is not None:
+        await notify_bot.delete_webhook(drop_pending_updates=True)
+        polling_tasks.append(asyncio.create_task(notify_dp.start_polling(notify_bot, handle_signals=False)))
+
     print("Бот запущен ✅")
-    await dp.start_polling(bot)
+    logging.info(f"Админы: {ADMIN_IDS}")
+    if _notify_bot_username:
+        logging.info(f"Notify-бот активен: @{_notify_bot_username}")
+
+    await asyncio.gather(*polling_tasks)
 
 
 if __name__ == "__main__":
