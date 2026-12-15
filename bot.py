@@ -48,48 +48,76 @@ def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
 
-async def send_notification(chat_id: int, text: str, **kwargs) -> bool:
+async def send_client_notification(chat_id: int, text: str) -> bool:
     """
-    Отправляет уведомление через отдельного notify-бота.
-    Если пользователь ещё не нажал /start у notify-бота — fallback на основного бота.
-    Возвращает True при успешной отправке.
+    Уведомление КЛИЕНТУ.
+
+    Отправляется через notify-бота БЕЗ инлайн-кнопок (это чисто канал уведомлений).
+    Если клиент ещё не нажал /start у notify-бота — fallback на основного бота
+    с полным клиентским меню.
     """
-    # 1) Пытаемся через отдельного notify-бота (если он есть и отличается от основного)
     if _notify_bot is not None and _notify_bot is not _main_bot:
         try:
-            await _notify_bot.send_message(chat_id, text, **kwargs)
+            await _notify_bot.send_message(chat_id, text)  # без reply_markup!
             return True
         except TelegramForbiddenError:
-            logging.info(f"Пользователь {chat_id} не запускал notify-бота, пробуем основного.")
+            logging.info(f"Клиент {chat_id} не запускал notify-бота, fallback на основной.")
         except TelegramRetryAfter as e:
             logging.warning(f"Лимит notify-бота! Ждём {e.retry_after} сек.")
             await asyncio.sleep(e.retry_after)
             try:
-                await _notify_bot.send_message(chat_id, text, **kwargs)
+                await _notify_bot.send_message(chat_id, text)
                 return True
             except Exception as e2:
                 logging.warning(f"Повтор notify-бота не удался для {chat_id}: {e2}")
         except Exception as e:
             logging.warning(f"Ошибка notify-бота для {chat_id}: {e}")
 
-    # 2) Fallback — основной бот
+    # Fallback — основной бот (с меню клиента, т.к. тут клиент точно активен)
     if _main_bot is not None:
         try:
-            await _main_bot.send_message(chat_id, text, **kwargs)
+            user = await get_user(chat_id)
+            markup = client_menu_kb(user) if user else None
+            await _main_bot.send_message(chat_id, text, reply_markup=markup)
             return True
         except TelegramForbiddenError:
-            logging.warning(f"Пользователь {chat_id} заблокировал и основного бота.")
+            logging.warning(f"Клиент {chat_id} заблокировал и основного бота.")
         except TelegramRetryAfter as e:
             logging.warning(f"Лимит основного бота! Ждём {e.retry_after} сек.")
             await asyncio.sleep(e.retry_after)
             try:
-                await _main_bot.send_message(chat_id, text, **kwargs)
+                user = await get_user(chat_id)
+                await _main_bot.send_message(chat_id, text, reply_markup=client_menu_kb(user) if user else None)
                 return True
             except Exception as e2:
                 logging.warning(f"Повтор основного бота не удался для {chat_id}: {e2}")
         except Exception as e:
             logging.warning(f"Ошибка основного бота для {chat_id}: {e}")
 
+    return False
+
+
+async def send_admin_notification(chat_id: int, text: str) -> bool:
+    """
+    Уведомление АДМИНУ. Всегда через основного бота — у админов там
+    админ-панель и все кнопки работают.
+    """
+    if _main_bot is None:
+        return False
+    try:
+        await _main_bot.send_message(chat_id, text)
+        return True
+    except TelegramForbiddenError:
+        logging.warning(f"Админ {chat_id} заблокировал бота.")
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after)
+        try:
+            await _main_bot.send_message(chat_id, text)
+            return True
+        except Exception:
+            pass
+    except Exception as e:
+        logging.error(f"Admin notify failed for {chat_id}: {e}")
     return False
 
 
@@ -357,7 +385,6 @@ def client_menu_kb(user=None) -> InlineKeyboardMarkup:
         else:
             buttons.insert(0, [InlineKeyboardButton(text="🚀 ЗАПУСТИТЬ ТОРГОВЛЮ", callback_data="client:start_trading")])
 
-    # Кнопка подключения notify-бота (только если настроен отдельный бот)
     if _notify_bot_username:
         buttons.append([InlineKeyboardButton(
             text="🔔 Подключить уведомления",
@@ -426,9 +453,11 @@ def clients_page_kb(rows, page, total) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def client_card_kb(tg_id: int) -> InlineKeyboardMarkup:
+def client_card_kb(tg_id: int, is_trading: int) -> InlineKeyboardMarkup:
+    toggle_text = "🛑 Выключить торговлю" if is_trading else "🚀 Включить торговлю"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💵 Начислить $", callback_data=f"admin:credit:{tg_id}")],
+        [InlineKeyboardButton(text=toggle_text, callback_data=f"admin:toggle_trading:{tg_id}")],
         [InlineKeyboardButton(text="⬅️ К клиентам", callback_data="admin:users:0")],
         [InlineKeyboardButton(text="⬅️ В админ-меню", callback_data="admin:menu")]
     ])
@@ -558,7 +587,7 @@ async def reg_set_login(message: Message, state: FSMContext):
         f"🆔 ID: <code>{message.from_user.id}</code>"
     )
     for admin_id in ADMIN_IDS:
-        await send_notification(admin_id, admin_text)
+        await send_admin_notification(admin_id, admin_text)
 
 
 # ==================== КЛИЕНТ ====================
@@ -786,7 +815,7 @@ async def withdraw_submit(call: CallbackQuery, state: FSMContext):
         f"💵 Сумма: <b>${data['amount']}</b>"
     )
     for admin_id in ADMIN_IDS:
-        await send_notification(admin_id, text)
+        await send_admin_notification(admin_id, text)
 
     await call.message.edit_text(f"✅ Заявка #{wid} отправлена админу.", reply_markup=client_menu_kb(user))
 
@@ -826,7 +855,7 @@ async def test_trade_report(message: Message):
             f"💰 <b>Результат: {sign}${total_profit}</b>\n\n"
             f"💵 <b>Новый баланс:</b> <b>${updated_user['crystals']}</b>"
         )
-        ok = await send_notification(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
+        ok = await send_client_notification(u['tg_id'], text)
         if ok:
             await message.answer(f"✅ Отчет отправлен клиенту {u['login']}")
         else:
@@ -857,6 +886,18 @@ async def admin_users(call: CallbackQuery):
     await call.message.edit_text(f"👥 <b>Клиенты</b> ({total})\n\nВыбери клиента:", reply_markup=clients_page_kb(rows, page, total))
 
 
+def _client_card_text(user) -> str:
+    trading_status = "🟢 Активна" if user['is_trading'] else "🔴 Остановлена"
+    return (
+        f"👤 <b>Карточка клиента</b>\n\n"
+        f"Логин: <code>{user['login']}</code>\n"
+        f"Имя: {user['full_name']}\n"
+        f"ID: <code>{user['tg_id']}</code>\n"
+        f"💵 Баланс: <b>${user['crystals']}</b>\n"
+        f"📈 Торговля: {trading_status}"
+    )
+
+
 @admin_router.callback_query(F.data.startswith("admin:user:"))
 async def admin_user_card(call: CallbackQuery):
     tg_id = int(call.data.split(":")[2])
@@ -864,9 +905,44 @@ async def admin_user_card(call: CallbackQuery):
     if not user:
         await call.answer("Клиент не найден", show_alert=True)
         return
-    trading_status = "🟢 Активна" if user['is_trading'] else "🔴 Остановлена"
-    text = f"👤 <b>Карточка клиента</b>\n\nЛогин: <code>{user['login']}</code>\nИмя: {user['full_name']}\nID: <code>{user['tg_id']}</code>\n💵 Баланс: <b>${user['crystals']}</b>\n📈 Торговля: {trading_status}"
-    await call.message.edit_text(text, reply_markup=client_card_kb(tg_id))
+    await call.message.edit_text(
+        _client_card_text(user),
+        reply_markup=client_card_kb(tg_id, user['is_trading'])
+    )
+
+
+@admin_router.callback_query(F.data.startswith("admin:toggle_trading:"))
+async def admin_toggle_trading(call: CallbackQuery):
+    tg_id = int(call.data.split(":")[2])
+    user = await get_user(tg_id)
+    if not user:
+        await call.answer("Клиент не найден", show_alert=True)
+        return
+
+    new_status = 0 if user["is_trading"] else 1
+    await set_trading_status(tg_id, new_status)
+    user = await get_user(tg_id)
+
+    await call.message.edit_text(
+        _client_card_text(user),
+        reply_markup=client_card_kb(tg_id, user['is_trading'])
+    )
+    await call.answer("🛑 Торговля выключена" if new_status == 0 else "🚀 Торговля включена")
+
+    if new_status == 0:
+        client_text = (
+            "🛑 <b>Торговля остановлена администратором.</b>\n\n"
+            "Бот больше не будет совершать сделки на вашем аккаунте.\n"
+            f"Ваш текущий баланс: <b>${user['crystals']}</b>\n\n"
+            "Для возобновления торговли свяжитесь с поддержкой: @tradingbot2027"
+        )
+    else:
+        client_text = (
+            "🚀 <b>Торговля возобновлена администратором.</b>\n\n"
+            f"Бот снова сканирует рынок и ищет точки входа.\n"
+            f"Ваш текущий баланс: <b>${user['crystals']}</b>"
+        )
+    await send_client_notification(tg_id, client_text)
 
 
 @admin_router.callback_query(F.data.startswith("admin:credit:"))
@@ -926,10 +1002,9 @@ async def credit_go(call: CallbackQuery, state: FSMContext):
     await add_crystals(tg_id, amount)
     user = await get_user(tg_id)
 
-    delivered = await send_notification(
+    delivered = await send_client_notification(
         tg_id,
-        f"💵 <b>Изменение баланса</b>\n\nСумма: <b>${amount:+d}</b>\nТекущий баланс: <b>${user['crystals']}</b>\n\n{notification}",
-        reply_markup=client_menu_kb(user)
+        f"💵 <b>Изменение баланса</b>\n\nСумма: <b>${amount:+d}</b>\nТекущий баланс: <b>${user['crystals']}</b>\n\n{notification}"
     )
 
     await call.message.edit_text(
@@ -974,7 +1049,7 @@ async def broadcast_go(call: CallbackQuery, state: FSMContext):
         user = await get_user(uid)
         if not user: continue
         personal_text = f"{base_text}\n\n💰 <b>Ваш актуальный баланс:</b> <b>${user['crystals']}</b>"
-        if await send_notification(uid, personal_text, reply_markup=client_menu_kb(user)):
+        if await send_client_notification(uid, personal_text):
             ok += 1
         else:
             fail += 1
@@ -1069,11 +1144,9 @@ async def withdrawal_accept(call: CallbackQuery):
     await add_crystals(w["tg_id"], -w["amount"])
     await finish_withdrawal(wid, "accepted")
 
-    updated_user = await get_user(w["tg_id"])
-    await send_notification(
+    await send_client_notification(
         w["tg_id"],
-        f"✅ <b>Заявка #{wid} принята</b>\n\n💵 Списано: <b>${w['amount']}</b>\n👛 Кошелёк: <code>{w['wallet']}</code>",
-        reply_markup=client_menu_kb(updated_user)
+        f"✅ <b>Заявка #{wid} принята</b>\n\n💵 Списано: <b>${w['amount']}</b>\n👛 Кошелёк: <code>{w['wallet']}</code>"
     )
 
     await call.message.edit_text(f"✅ Заявка #{wid} принята, средства списаны.", reply_markup=back_to_admin_kb())
@@ -1088,11 +1161,9 @@ async def withdrawal_reject(call: CallbackQuery):
         return
 
     await finish_withdrawal(wid, "rejected")
-    user = await get_user(w["tg_id"])
-    await send_notification(
+    await send_client_notification(
         w["tg_id"],
-        f"❌ <b>Заявка #{wid} отклонена</b>\n\n💵 Сумма не списана: <b>${w['amount']}</b>\nСвяжись с поддержкой: @tradingbot2027",
-        reply_markup=client_menu_kb(user)
+        f"❌ <b>Заявка #{wid} отклонена</b>\n\n💵 Сумма не списана: <b>${w['amount']}</b>\nСвяжись с поддержкой: @tradingbot2027"
     )
 
     await call.message.edit_text(f"❌ Заявка #{wid} отклонена.", reply_markup=back_to_admin_kb())
@@ -1143,7 +1214,7 @@ async def hourly_trading_loop():
                         f"<i>(Средства уже добавлены в ваш профиль)</i>"
                     )
 
-                    await send_notification(u['tg_id'], text, reply_markup=client_menu_kb(updated_user))
+                    await send_client_notification(u['tg_id'], text)
                     await asyncio.sleep(0.2)
 
                 except Exception as e:
@@ -1184,7 +1255,16 @@ async def main():
             async def _notify_start(message: Message):
                 await message.answer(
                     "✅ <b>Уведомления подключены!</b>\n\n"
-                    "Теперь вы будете получать отчеты о торговле и другие уведомления здесь."
+                    "Теперь вы будете получать отчеты о торговле и другие уведомления здесь.\n\n"
+                    "🔔 Этот бот — только канал уведомлений. "
+                    "Для управления аккаунтом откройте основного бота."
+                )
+
+            @notify_dp.message()
+            async def _notify_other(message: Message):
+                await message.answer(
+                    "🔔 Этот бот присылает только уведомления.\n"
+                    "Для управления аккаунтом откройте основного бота."
                 )
         except Exception as e:
             logging.error(f"Не удалось инициализировать notify-бота: {e}")
@@ -1198,7 +1278,6 @@ async def main():
     dp.include_router(admin_router)
     dp.include_router(client_router)
 
-    # Запускаем фоновый цикл
     asyncio.create_task(hourly_trading_loop())
 
     await bot.delete_webhook(drop_pending_updates=True)
